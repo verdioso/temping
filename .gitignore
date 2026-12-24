@@ -8,3 +8,11 @@ dist/
 *.log
 .venv/
 venv/
+
+# Local AI assistant instructions & project docs
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+docs/
+.agents/
+.claude/
