@@ -1,0 +1,12 @@
+[Unit]
+Description=TemPing background temperature logger
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/temping/temping-bin daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

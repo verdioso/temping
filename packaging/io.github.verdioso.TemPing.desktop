@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TemPing
+Comment=Lightweight background temperature monitor and spike logger
+Exec=temping gui
+Icon=temping
+Terminal=false
+Categories=Utility;System;Monitor;
+StartupNotify=true
