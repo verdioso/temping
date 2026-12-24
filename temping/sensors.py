@@ -45,30 +45,67 @@ def _hwmon_device_key(hw: Path) -> str:
     return hw.name
 
 
-def _default_policy(driver: str, label: str, channel: str) -> tuple[bool, float | None]:
+def _read_limit(temp_file: Path, suffix: str) -> float | None:
+    path = temp_file.with_name(temp_file.name.replace("_input", suffix))
+    val = _read_temp(path)
+    if val is not None and 40.0 <= val <= 130.0:
+        return val
+    return None
+
+
+def _clamp_threshold(value: float, low: float, high: float) -> float:
+    return float(round(max(low, min(high, value))))
+
+
+def _default_policy(
+    driver: str,
+    label: str,
+    channel: str,
+    temp_file: Path,
+    has_dedicated_cpu: bool = False,
+) -> tuple[bool, float | None]:
     d = driver.lower()
     lbl = label.lower()
+    crit = _read_limit(temp_file, "_crit")
+    tmax = _read_limit(temp_file, "_max")
+
     if d == "coretemp":
+        ref = crit or tmax
+        threshold = _clamp_threshold(ref - 10.0, 70.0, 95.0) if ref else 85.0
         if lbl == "package id 0":
-            return True, 85.0
-        return False, 90.0
+            return True, threshold
+        return False, min(95.0, threshold + 5.0)
     if d in ("k10temp", "zenpower"):
+        ref = crit or tmax
+        threshold = _clamp_threshold(ref - 10.0, 70.0, 95.0) if ref else 85.0
         if lbl in ("tctl", "tdie") or (not label and channel == "temp1_input"):
-            return True, 85.0
-        return False, 90.0
+            return True, threshold
+        return False, min(95.0, threshold + 5.0)
     if d == "amdgpu":
-        return (channel == "temp1_input"), 80.0
+        ref = crit or tmax
+        threshold = _clamp_threshold(ref - 15.0, 65.0, 95.0) if ref else 80.0
+        return (channel == "temp1_input"), threshold
     if d == "nvme":
+        ref = tmax or (crit - 5.0 if crit else None)
+        threshold = _clamp_threshold(ref - 15.0, 55.0, 75.0) if ref else 65.0
         if lbl == "composite" or (not label and channel == "temp1_input"):
-            return True, 65.0
-        return False, 70.0
+            return True, threshold
+        return False, min(80.0, threshold + 5.0)
     if d == "spd5118":
-        return True, 65.0
+        # JEDEC temp1_max (typically 55°C) is a refresh-rate boundary, not danger; use crit.
+        threshold = _clamp_threshold(crit - 15.0, 55.0, 80.0) if crit else 65.0
+        return True, threshold
     if d in ("iwlwifi_1", "iwlwifi"):
-        return True, 80.0
+        ref = crit or tmax
+        threshold = _clamp_threshold(ref - 15.0, 65.0, 95.0) if ref else 80.0
+        return True, threshold
     if d == "acpitz":
-        return (channel == "temp1_input"), 85.0
-    return False, 75.0
+        ref = crit or tmax
+        threshold = _clamp_threshold(ref - 10.0, 70.0, 95.0) if ref else 85.0
+        return (channel == "temp1_input" and not has_dedicated_cpu), threshold
+    ref = crit or tmax
+    threshold = _clamp_threshold(ref - 15.0, 55.0, 95.0) if ref else 75.0
+    return False, threshold
 
 
 def _friendly_name(driver: str, hw: Path, label: str, channel: str, dev_key: str) -> str:
@@ -98,8 +135,11 @@ def discover_hwmon(sys_root: Path = Path("/sys")) -> tuple[list[dict], dict[str,
     base = sys_root / "class/hwmon"
     if not base.exists():
         return configs, paths
-    for hw in sorted(base.glob("hwmon*")):
-        driver = _read_text(hw / "name") or hw.name
+    hw_dirs = sorted(base.glob("hwmon*"))
+    drivers = {hw: (_read_text(hw / "name") or hw.name) for hw in hw_dirs}
+    has_dedicated_cpu = any(d.lower() in ("coretemp", "k10temp", "zenpower") for d in drivers.values())
+    for hw in hw_dirs:
+        driver = drivers[hw]
         dev_key = _hwmon_device_key(hw)
         for temp_file in sorted(hw.glob("temp*_input")):
             if _read_temp(temp_file) is None:
@@ -108,7 +148,7 @@ def discover_hwmon(sys_root: Path = Path("/sys")) -> tuple[list[dict], dict[str,
             label_file = temp_file.with_name(channel.replace("_input", "_label"))
             label = _read_text(label_file)
             sid = f"hwmon:{driver}:{dev_key}:{channel}"
-            enabled, threshold = _default_policy(driver, label, channel)
+            enabled, threshold = _default_policy(driver, label, channel, temp_file, has_dedicated_cpu)
             configs.append(
                 {
                     "id": sid,
@@ -141,7 +181,26 @@ def _nvidia_sleeping(sys_root: Path = Path("/sys")) -> bool:
     )
 
 
-def query_nvidia(sys_root: Path = Path("/sys")) -> tuple[list[dict], dict[str, float]]:
+def _query_nvidia_target_temp(nvidia_smi: str) -> float | None:
+    import re
+    try:
+        proc = subprocess.run(
+            [nvidia_smi, "-q", "-d", "TEMPERATURE"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"GPU Target Temperature Specification\s*:\s*(\d+(?:\.\d+)?)\s*C", proc.stdout)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def query_nvidia(sys_root: Path = Path("/sys"), include_limits: bool = False) -> tuple[list[dict], dict[str, float]]:
     """Query NVIDIA GPU temperatures unless all NVIDIA GPUs are runtime-suspended."""
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi or _nvidia_sleeping(sys_root):
@@ -157,6 +216,8 @@ def query_nvidia(sys_root: Path = Path("/sys")) -> tuple[list[dict], dict[str, f
         return [], {}
     if proc.returncode != 0:
         return [], {}
+    target_temp = _query_nvidia_target_temp(nvidia_smi) if include_limits else None
+    default_threshold = _clamp_threshold(target_temp - 10.0, 65.0, 85.0) if target_temp else 75.0
     configs: list[dict] = []
     temps: dict[str, float] = {}
     for row in csv.reader(proc.stdout.splitlines(), skipinitialspace=True):
@@ -177,7 +238,7 @@ def query_nvidia(sys_root: Path = Path("/sys")) -> tuple[list[dict], dict[str, f
                 "driver": "nvidia-smi",
                 "kind": "nvidia",
                 "enabled": True,
-                "threshold_c": 75.0,
+                "threshold_c": default_threshold,
             }
         )
         temps[sid] = round(temp, 1)
@@ -188,7 +249,7 @@ def scan_sensors(existing_config: dict | None = None, sys_root: Path = Path("/sy
     """Discover all sensors, preserving enabled/threshold/name overrides from existing_config."""
     existing = {s["id"]: s for s in (existing_config or {}).get("sensors", []) if s.get("id")}
     hw_configs, _ = discover_hwmon(sys_root)
-    nv_configs, _ = query_nvidia(sys_root)
+    nv_configs, _ = query_nvidia(sys_root, include_limits=True)
     merged: list[dict] = []
     seen = set()
     for item in hw_configs + nv_configs:

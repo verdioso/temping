@@ -16,6 +16,7 @@ def main(argv: list[str] | None = None) -> int:
 
     scan_p = sub.add_parser("scan", help="Discover hardware temperature sensors and update config")
     scan_p.add_argument("--json", action="store_true", help="Print discovered config as JSON")
+    scan_p.add_argument("--reset", action="store_true", help="Recompute default sensor thresholds from hardware limits")
 
     sub.add_parser("daemon", help="Run background temperature logger")
 
@@ -30,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "scan":
         cfg = ensure_initialized()
-        cfg["sensors"] = scan_sensors(cfg)
+        cfg["sensors"] = scan_sensors(None if args.reset else cfg)
         save_config(cfg)
         if args.json:
             print(json.dumps(cfg, indent=2, ensure_ascii=False))

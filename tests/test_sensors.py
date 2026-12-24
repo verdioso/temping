@@ -11,8 +11,10 @@ def _make_fake_sys(root: Path, nvidia_suspended: bool = False) -> None:
     (hw10 / "name").write_text("coretemp\n")
     (hw10 / "temp1_input").write_text("62500\n")
     (hw10 / "temp1_label").write_text("Package id 0\n")
+    (hw10 / "temp1_crit").write_text("100000\n")
     (hw10 / "temp2_input").write_text("59000\n")
     (hw10 / "temp2_label").write_text("Core 0\n")
+    (hw10 / "temp2_crit").write_text("100000\n")
 
     hw3 = root / "class/hwmon/hwmon3"
     (hw3 / "device").mkdir(parents=True)
@@ -20,6 +22,19 @@ def _make_fake_sys(root: Path, nvidia_suspended: bool = False) -> None:
     (hw3 / "device/model").write_text("Samsung SSD 990 PRO\n")
     (hw3 / "temp1_input").write_text("41200\n")
     (hw3 / "temp1_label").write_text("Composite\n")
+    (hw3 / "temp1_max").write_text("81850\n")
+
+    hw8 = root / "class/hwmon/hwmon8"
+    (hw8 / "device").mkdir(parents=True)
+    (hw8 / "name").write_text("spd5118\n")
+    (hw8 / "temp1_input").write_text("52000\n")
+    (hw8 / "temp1_max").write_text("55000\n")
+    (hw8 / "temp1_crit").write_text("85000\n")
+
+    hw1 = root / "class/hwmon/hwmon1"
+    (hw1 / "device").mkdir(parents=True)
+    (hw1 / "name").write_text("acpitz\n")
+    (hw1 / "temp1_input").write_text("60000\n")
 
     pci_nv = root / "bus/pci/devices/0000:01:00.0/power"
     pci_nv.mkdir(parents=True)
@@ -35,15 +50,20 @@ class SensorTests(unittest.TestCase):
             _make_fake_sys(root, nvidia_suspended=True)
             configs, paths = discover_hwmon(root)
             by_id = {c["id"]: c for c in configs}
-            self.assertEqual(len(paths), 3)
+            self.assertEqual(len(paths), 5)
             pkg = [c for c in configs if "Package id 0" in c["name"]][0]
             core = [c for c in configs if "Core 0" in c["name"]][0]
             nvme = [c for c in configs if "Composite" in c["name"]][0]
+            ram = [c for c in configs if c["driver"] == "spd5118"][0]
+            acpi = [c for c in configs if c["driver"] == "acpitz"][0]
             self.assertTrue(pkg["enabled"])
-            self.assertEqual(pkg["threshold_c"], 85.0)
+            self.assertEqual(pkg["threshold_c"], 90.0)
             self.assertFalse(core["enabled"])
             self.assertTrue(nvme["enabled"])
-            self.assertEqual(nvme["threshold_c"], 65.0)
+            self.assertEqual(nvme["threshold_c"], 67.0)
+            self.assertTrue(ram["enabled"])
+            self.assertEqual(ram["threshold_c"], 70.0)
+            self.assertFalse(acpi["enabled"])
             self.assertIn(pkg["id"], by_id)
 
     def test_sleeping_nvidia_is_not_woken_and_preserved_in_scan(self):
