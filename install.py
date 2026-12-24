@@ -60,5 +60,16 @@ unit_dest.parent.mkdir(parents=True, exist_ok=True)
 shutil.copy2(source / "packaging/temping.service", unit_dest)
 
 subprocess.run([str(exe), "scan"], check=True)
-print("Installed TemPing. To enable background logging on login:")
-print("  systemctl --user daemon-reload && systemctl --user enable --now temping.service")
+enabled = False
+try:
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "temping.service"], check=True)
+    enabled = True
+except (OSError, subprocess.CalledProcessError):
+    pass
+
+if enabled:
+    print("Installed TemPing and enabled background logging (`temping.service`).")
+else:
+    print("Installed TemPing. To enable background logging on login:")
+    print("  systemctl --user daemon-reload && systemctl --user enable --now temping.service")

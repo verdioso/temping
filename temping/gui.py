@@ -1,6 +1,7 @@
 """Minimal PyQt6 GUI for TemPing: live sensors, thresholds, and log viewer."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,46 @@ def _service_active() -> bool:
         return res.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _service_enabled() -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-enabled", "--quiet", "temping.service"],
+            timeout=2.0,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def autostart_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "autostart/io.github.verdioso.TemPing.desktop"
+
+
+def is_tray_autostart() -> bool:
+    return autostart_path().exists()
+
+
+def set_tray_autostart(enabled: bool, launcher: Path | None = None) -> None:
+    target = autostart_path()
+    if enabled:
+        exe = launcher or (Path(__file__).resolve().parent.parent / "temping-bin")
+        escaped = str(exe).replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=TemPing\n"
+            "Comment=Lightweight background temperature monitor and spike logger\n"
+            f'Exec="{escaped}" gui --minimized\n'
+            "Icon=temping\n"
+            "Terminal=false\n",
+            encoding="utf-8",
+        )
+    else:
+        target.unlink(missing_ok=True)
 
 
 def _tail_log(path: Path, lines: int = 80) -> str:
@@ -103,6 +144,17 @@ def run_gui(minimized: bool = False) -> int:
     actions.addStretch()
     actions.addWidget(status_lbl)
 
+    # Autostart row
+    autostart_row = QtWidgets.QHBoxLayout()
+    root.addLayout(autostart_row)
+    daemon_auto_chk = QtWidgets.QCheckBox("Start background logger at login")
+    daemon_auto_chk.setChecked(_service_enabled())
+    tray_auto_chk = QtWidgets.QCheckBox("Start tray viewer at login")
+    tray_auto_chk.setChecked(is_tray_autostart())
+    autostart_row.addWidget(daemon_auto_chk)
+    autostart_row.addWidget(tray_auto_chk)
+    autostart_row.addStretch()
+
     # Log tail box
     log_box = QtWidgets.QPlainTextEdit()
     log_box.setReadOnly(True)
@@ -172,6 +224,24 @@ def run_gui(minimized: bool = False) -> int:
         subprocess.run(["systemctl", "--user", action, "temping.service"], check=False)
         refresh_service_ui()
 
+    def toggle_daemon_autostart(checked: bool):
+        cmd = ["systemctl", "--user", "enable", "--now", "temping.service"] if checked else ["systemctl", "--user", "disable", "temping.service"]
+        subprocess.run(cmd, check=False)
+        daemon_auto_chk.blockSignals(True)
+        daemon_auto_chk.setChecked(_service_enabled())
+        daemon_auto_chk.blockSignals(False)
+        refresh_service_ui()
+        status_lbl.setText("Background logger autostart enabled" if daemon_auto_chk.isChecked() else "Background logger autostart disabled")
+
+    def toggle_tray_autostart(checked: bool):
+        try:
+            set_tray_autostart(checked)
+            status_lbl.setText("Tray viewer autostart enabled" if checked else "Tray viewer autostart disabled")
+        except OSError as exc:
+            status_lbl.setText(f"Autostart error: {exc}")
+
+    last_log_text = [""]
+
     def refresh_live():
         readings = reader.read(cfg["sensors"], only_enabled=False)
         by_id = {r.sensor_id: r for r in readings}
@@ -199,8 +269,11 @@ def run_gui(minimized: bool = False) -> int:
                 temp_item.setText("asleep")
             else:
                 temp_item.setText("—")
-        log_box.setPlainText(_tail_log(log_path()))
-        log_box.verticalScrollBar().setValue(log_box.verticalScrollBar().maximum())
+        log_text = _tail_log(log_path())
+        if log_text != last_log_text[0]:
+            log_box.setPlainText(log_text)
+            log_box.verticalScrollBar().setValue(log_box.verticalScrollBar().maximum())
+            last_log_text[0] = log_text
         refresh_service_ui()
         if tray_available:
             tray.setToolTip("TemPing · " + (" | ".join(hot_summary) if hot_summary else "Monitoring"))
@@ -208,6 +281,8 @@ def run_gui(minimized: bool = False) -> int:
     rescan_btn.clicked.connect(do_rescan)
     save_btn.clicked.connect(collect_and_save)
     svc_btn.clicked.connect(toggle_service)
+    daemon_auto_chk.toggled.connect(toggle_daemon_autostart)
+    tray_auto_chk.toggled.connect(toggle_tray_autostart)
     open_log_btn.clicked.connect(
         lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(log_path().parent)))
     )
