@@ -62,6 +62,13 @@ def set_tray_autostart(enabled: bool, launcher: Path | None = None) -> None:
         target.unlink(missing_ok=True)
 
 
+def _display_path(path: Path) -> str:
+    try:
+        return "~/" + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
 def _tail_log(path: Path, lines: int = 80) -> str:
     if not path.exists():
         return "(No log entries yet. Start the background service or run `temping daemon`.)"
@@ -137,7 +144,7 @@ def run_gui(minimized: bool = False) -> int:
     rescan_btn = QtWidgets.QPushButton("Re-scan Sensors")
     save_btn = QtWidgets.QPushButton("Save Config")
     open_log_btn = QtWidgets.QPushButton("Open Log Folder")
-    status_lbl = QtWidgets.QLabel(f"Log: {log_path()}")
+    status_lbl = QtWidgets.QLabel(f"Log: {_display_path(log_path())}")
     actions.addWidget(rescan_btn)
     actions.addWidget(save_btn)
     actions.addWidget(open_log_btn)
@@ -205,7 +212,7 @@ def run_gui(minimized: bool = False) -> int:
         cfg["interval_minutes"] = float(interval_spin.value())
         cfg["poll_seconds"] = float(poll_spin.value())
         save_config(cfg)
-        status_lbl.setText(f"Saved {config_path()}")
+        status_lbl.setText(f"Saved {_display_path(config_path())}")
 
     def do_rescan():
         cfg["sensors"] = scan_sensors(cfg)

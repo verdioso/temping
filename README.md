@@ -22,6 +22,12 @@ Designed for laptops and workstations running local LLMs, builds, or gaming sess
 - **Hot config reload:** Edit thresholds or intervals in the GUI or `~/.config/temping/config.json` and the background daemon picks them up automatically.
 - **Minimal PyQt6 GUI + system tray:** Live sensor table, session peaks, threshold editor, live log tail, login autostart toggles, and `systemd --user` service control.
 
+## Screenshots
+
+| Live GUI & Log Tail | Sustained-Heat Popup & KDE Tray |
+| --- | --- |
+| ![TemPing GUI](assets/temping-gui.png) | ![TemPing Notification & Tray](assets/temping-notification.png) |
+
 ## Requirements
 
 - Linux with Python 3.10+
@@ -82,6 +88,20 @@ temping gui --minimized
 2026-12-25 01:07:15 [SPIKE] sensor="CPU · Package id 0" id="hwmon:coretemp:coretemp.0:temp1_input" temp=91.0 threshold=90.0 cpu_load=68.2% cpu_mhz=4100 procs="llama-server(54.0%),python3(8.5%)"
 2026-12-25 01:07:35 [RECOVER] sensor="CPU · Package id 0" id="hwmon:coretemp:coretemp.0:temp1_input" temp=86.5 below=88.0 duration_s=20 peak=92.5
 2026-12-25 01:10:00 [PING] readings="CPU · Package id 0=74.0C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=54.0C" peaks="CPU · Package id 0=92.5C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=58.0C"
+```
+
+## Example `temping report` Output
+
+```text
+TemPing Report (last 24h, 61 log entries):
+  Sensor                                          Peak  Spikes  Above Limit
+  --------------------------------------------------------------------------
+  CPU · Package id 0                            94.0°C      15       1m 25s
+  GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU   58.0°C       0           0s
+  NVMe (Samsung SSD 990 PRO 1TB) · Composite    46.9°C       0           0s
+  RAM (13-0050)                                 56.2°C       0           0s
+
+  Most frequent processes during spikes: llama-server (12x), python3 (3x)
 ```
 
 ## Running Tests
