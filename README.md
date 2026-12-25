@@ -12,13 +12,15 @@ Designed for laptops and workstations running local LLMs, builds, or gaming sess
 
 - **First-run sensor scan:** Automatically discovers Linux `hwmon` sensors (`coretemp`, `k10temp`/`zenpower`, `nvme`, `spd5118` DDR5 RAM, `amdgpu`, `iwlwifi`, `acpitz`) plus NVIDIA GPUs via `nvidia-smi`.
 - **Stable across reboots:** Tracks sensors by hardware device identity rather than ephemeral `hwmonN` indices.
-- **Optimus / hybrid GPU friendly:** Checks PCI `runtime_status` before calling `nvidia-smi`, so a sleeping dGPU stays asleep.
-- **Two-mode logging (`~/.local/state/temping/temping.log`):**
-  - `[PING]` periodic heartbeat every `X` minutes (default: `5.0 min`).
-  - `[SPIKE]` / `[RECOVER]` immediate logging when any enabled sensor crosses its threshold (with hysteresis & cooldown to avoid log spam).
-  - Automatic size-based log rotation (`5 MiB × 5` backups by default).
+- **Optimus / hybrid GPU friendly:** Checks PCI `runtime_status` before calling `nvidia-smi`, backs off idle polling so an idle dGPU can suspend (`D3cold`), and upgrades sleeping PCI placeholders automatically if a GPU wakes later.
+- **Two-mode structured `logfmt` logging (`~/.local/state/temping/temping.log`):**
+  - `[PING]` periodic heartbeat every `X` minutes (default: `5.0 min`) with current readings and interval peaks.
+  - `[SPIKE]` / `[RECOVER]` immediate `fsync`-backed logging with CPU load, frequency, fans (if exposed), warning-gated top 3 CPU process names (no CLI args/secrets), NVIDIA util/power/throttle/processes when awake, plus spike duration and peak on recovery.
+  - Automatically speeds up polling to `1.0s` whenever any sensor is near its spike limit, and rotates logs (`5 MiB × 5` backups by default).
+- **24-hour summary report (`temping report`):** Summarizes peaks, spike counts, time above threshold, and top processes during spikes.
+- **Sustained-heat desktop popups:** Optional freedesktop notifications (`notify-send`) when a sensor stays `>= threshold - 5°C` for 20s, including top CPU processes as context. *(Minimal window managers such as Hyprland, Sway, or i3 require a notification daemon like `dunst` or `mako`.)*
 - **Hot config reload:** Edit thresholds or intervals in the GUI or `~/.config/temping/config.json` and the background daemon picks them up automatically.
-- **Minimal PyQt6 GUI + system tray:** Live sensor table, session peaks, threshold editor, live log tail, and `systemd --user` service control.
+- **Minimal PyQt6 GUI + system tray:** Live sensor table, session peaks, threshold editor, live log tail, login autostart toggles, and `systemd --user` service control.
 
 ## Requirements
 
@@ -56,9 +58,11 @@ systemctl --user enable --now temping.service
 
 ```sh
 temping scan           # Discover sensors and update ~/.config/temping/config.json
+temping scan --reset   # Recompute hardware-aware thresholds from hwmon/NVIDIA limits
 temping status         # Print current readings for enabled sensors
 temping daemon         # Run the background logger in the foreground
 temping logs -n 50     # Print the last 50 log lines
+temping report         # Summarize last 24h peaks, spikes, durations, and top processes
 temping gui            # Open the live PyQt6 monitor & log viewer
 temping gui --minimized
 ```
@@ -74,10 +78,10 @@ temping gui --minimized
 ## Example Log Output
 
 ```text
-2026-12-24 22:05:00 [SCAN] sensors=32 enabled=6 interval=5.0m poll=5.0s | CPU · Package id 0: 71.0°C | GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU: 52.0°C | NVMe (Samsung): 39.9°C
-2026-12-24 22:07:15 [SPIKE] CPU · Package id 0: 86.0°C (threshold >= 85.0°C)
-2026-12-24 22:08:05 [RECOVER] CPU · Package id 0: 81.0°C (below 83.0°C)
-2026-12-24 22:10:00 [PING] CPU · Package id 0: 74.0°C | GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU: 54.0°C | NVMe (Samsung): 41.2°C
+2026-12-25 01:05:00 [SCAN] sensors=38 enabled=7 interval=5.0m poll=5.0s readings="CPU · Package id 0=71.0C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=52.0C"
+2026-12-25 01:07:15 [SPIKE] sensor="CPU · Package id 0" id="hwmon:coretemp:coretemp.0:temp1_input" temp=91.0 threshold=90.0 cpu_load=68.2% cpu_mhz=4100 procs="llama-server(54.0%),python3(8.5%)"
+2026-12-25 01:07:35 [RECOVER] sensor="CPU · Package id 0" id="hwmon:coretemp:coretemp.0:temp1_input" temp=86.5 below=88.0 duration_s=20 peak=92.5
+2026-12-25 01:10:00 [PING] readings="CPU · Package id 0=74.0C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=54.0C" peaks="CPU · Package id 0=92.5C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=58.0C"
 ```
 
 ## Running Tests

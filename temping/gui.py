@@ -243,7 +243,15 @@ def run_gui(minimized: bool = False) -> int:
     last_log_text = [""]
 
     def refresh_live():
-        readings = reader.read(cfg["sensors"], only_enabled=False)
+        readings = reader.read(
+            cfg["sensors"],
+            only_enabled=False,
+            idle_backoff_seconds=float(cfg.get("nvidia_idle_backoff_seconds", 30.0)),
+        )
+        if reader.config_dirty:
+            save_config(cfg)
+            reader.config_dirty = False
+            populate_table()
         by_id = {r.sensor_id: r for r in readings}
         hot_summary = []
         for idx, (sid, chk, spin) in enumerate(row_widgets):
@@ -256,7 +264,7 @@ def run_gui(minimized: bool = False) -> int:
                 prev = peaks.get(sid)
                 if prev is None or r.temp_c > prev:
                     peaks[sid] = r.temp_c
-                temp_item.setText(f"{r.temp_c:.1f}")
+                temp_item.setText(f"{r.temp_c:.1f} (idle)" if r.status == "idle" else f"{r.temp_c:.1f}")
                 peak_item.setText(f"{peaks[sid]:.1f}")
                 limit = spin.value()
                 if limit > 0 and r.temp_c >= limit:
@@ -267,6 +275,8 @@ def run_gui(minimized: bool = False) -> int:
                     hot_summary.append(f"{r.name}: {r.temp_c:.0f}°C")
             elif r.status == "sleeping":
                 temp_item.setText("asleep")
+            elif r.status == "idle":
+                temp_item.setText("idle")
             else:
                 temp_item.setText("—")
         log_text = _tail_log(log_path())

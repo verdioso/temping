@@ -11,8 +11,14 @@ DEFAULT_CONFIG: dict = {
     "version": 1,
     "interval_minutes": 5.0,
     "poll_seconds": 5.0,
+    "fast_poll_seconds": 1.0,
+    "near_limit_margin_c": 5.0,
     "cooldown_seconds": 60.0,
     "hysteresis_c": 2.0,
+    "nvidia_idle_backoff_seconds": 30.0,
+    "warning_offset_c": 5.0,
+    "warning_duration_seconds": 20.0,
+    "notify_enabled": True,
     "max_log_bytes": 5 * 1024 * 1024,
     "backup_count": 5,
     "sensors": [],
@@ -42,14 +48,22 @@ def validate_config(data: dict) -> dict:
         raise ValueError("Unsupported config format (expected version=1)")
     interval = float(data.get("interval_minutes", 5.0))
     poll = float(data.get("poll_seconds", 5.0))
+    fast_poll = float(data.get("fast_poll_seconds", 1.0))
+    near_margin = float(data.get("near_limit_margin_c", 5.0))
     cooldown = float(data.get("cooldown_seconds", 60.0))
     hysteresis = float(data.get("hysteresis_c", 2.0))
+    nv_backoff = float(data.get("nvidia_idle_backoff_seconds", 30.0))
+    warn_offset = float(data.get("warning_offset_c", 5.0))
+    warn_duration = float(data.get("warning_duration_seconds", 20.0))
+    notify_enabled = bool(data.get("notify_enabled", True))
     max_bytes = int(data.get("max_log_bytes", 5 * 1024 * 1024))
     backups = int(data.get("backup_count", 5))
-    if interval <= 0 or poll <= 0:
-        raise ValueError("interval_minutes and poll_seconds must be > 0")
-    if cooldown < 0 or hysteresis < 0:
-        raise ValueError("cooldown_seconds and hysteresis_c must be >= 0")
+    if interval <= 0 or poll <= 0 or fast_poll <= 0:
+        raise ValueError("interval_minutes, poll_seconds, and fast_poll_seconds must be > 0")
+    if cooldown < 0 or hysteresis < 0 or nv_backoff < 0 or near_margin < 0:
+        raise ValueError("cooldown, hysteresis, backoff, and margin values must be >= 0")
+    if warn_offset < 0 or warn_duration < 0:
+        raise ValueError("warning_offset_c and warning_duration_seconds must be >= 0")
     if max_bytes < 4096 or backups < 0:
         raise ValueError("Invalid log rotation limits")
     sensors = data.get("sensors", [])
@@ -65,22 +79,29 @@ def validate_config(data: dict) -> dict:
             continue
         seen.add(sid)
         threshold = s.get("threshold_c")
-        cleaned.append(
-            {
-                "id": sid,
-                "name": str(s.get("name", sid)),
-                "driver": str(s.get("driver", "")),
-                "kind": str(s.get("kind", "hwmon")),
-                "enabled": bool(s.get("enabled", True)),
-                "threshold_c": None if threshold is None else float(threshold),
-            }
-        )
+        entry = {
+            "id": sid,
+            "name": str(s.get("name", sid)),
+            "driver": str(s.get("driver", "")),
+            "kind": str(s.get("kind", "hwmon")),
+            "enabled": bool(s.get("enabled", True)),
+            "threshold_c": None if threshold is None else float(threshold),
+        }
+        if s.get("pci_slot"):
+            entry["pci_slot"] = str(s["pci_slot"])
+        cleaned.append(entry)
     return {
         "version": 1,
         "interval_minutes": interval,
         "poll_seconds": poll,
+        "fast_poll_seconds": fast_poll,
+        "near_limit_margin_c": near_margin,
         "cooldown_seconds": cooldown,
         "hysteresis_c": hysteresis,
+        "nvidia_idle_backoff_seconds": nv_backoff,
+        "warning_offset_c": warn_offset,
+        "warning_duration_seconds": warn_duration,
+        "notify_enabled": notify_enabled,
         "max_log_bytes": max_bytes,
         "backup_count": backups,
         "sensors": cleaned,

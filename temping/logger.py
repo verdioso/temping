@@ -2,13 +2,50 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable
 
 from .config import load_config, log_path, save_config
-from .sensors import Reading, SensorReader, scan_sensors
+from .notify import SustainedHeatNotifier
+from .sensors import Reading, SensorReader, query_nvidia_details, scan_sensors
+from .sysinfo import ProcessSampler, cpu_load_percent, read_cpu_freq_mhz, read_cpu_times, read_fans
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+class SyncingRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that fsyncs the directory on new files and flushes/fsyncs on demand."""
+
+    def _open(self):
+        existed = Path(self.baseFilename).exists()
+        stream = super()._open()
+        if not existed:
+            _fsync_dir(Path(self.baseFilename).parent)
+        return stream
+
+    def sync_now(self) -> None:
+        self.acquire()
+        try:
+            if self.stream:
+                self.stream.flush()
+                try:
+                    os.fsync(self.stream.fileno())
+                except OSError:
+                    pass
+        finally:
+            self.release()
 
 
 def build_file_logger(target_log: Path, max_bytes: int, backup_count: int) -> logging.Logger:
@@ -19,7 +56,7 @@ def build_file_logger(target_log: Path, max_bytes: int, backup_count: int) -> lo
     for h in list(logger.handlers):
         logger.removeHandler(h)
         h.close()
-    handler = RotatingFileHandler(
+    handler = SyncingRotatingFileHandler(
         target_log,
         maxBytes=max_bytes,
         backupCount=backup_count,
@@ -30,39 +67,153 @@ def build_file_logger(target_log: Path, max_bytes: int, backup_count: int) -> lo
     return logger
 
 
+def _sync_logger(logger: logging.Logger) -> None:
+    for h in logger.handlers:
+        if isinstance(h, SyncingRotatingFileHandler):
+            h.sync_now()
+
+
+def _escape_logfmt(value: object) -> str:
+    text = str(value)
+    if text == "" or any(ch.isspace() or ch in '"=\\' for ch in text):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return f'"{escaped}"'
+    return text
+
+
+def format_logfmt(**fields: object) -> str:
+    """Serialize non-None key=value fields in logfmt order."""
+    parts = []
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        parts.append(f"{key}={_escape_logfmt(value)}")
+    return " ".join(parts)
+
+
+def _parse_logfmt(body: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    i = 0
+    n = len(body)
+    while i < n:
+        while i < n and body[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        eq = body.find("=", i)
+        if eq == -1:
+            break
+        key = body[i:eq].strip()
+        i = eq + 1
+        if i < n and body[i] == '"':
+            i += 1
+            buf = []
+            while i < n:
+                ch = body[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = body[i + 1]
+                    buf.append("\n" if nxt == "n" else nxt)
+                    i += 2
+                elif ch == '"':
+                    i += 1
+                    break
+                else:
+                    buf.append(ch)
+                    i += 1
+            fields[key] = "".join(buf)
+        else:
+            start = i
+            while i < n and not body[i].isspace():
+                i += 1
+            fields[key] = body[start:i]
+    return fields
+
+
+def parse_log_line(line: str) -> dict | None:
+    """Parse a TemPing log line into {timestamp, tag, fields, raw}."""
+    stripped = line.strip()
+    if len(stripped) < 22 or stripped[19] != " " or stripped[20] != "[":
+        return None
+    timestamp = stripped[:19]
+    close_idx = stripped.find("]", 21)
+    if close_idx == -1:
+        return None
+    tag = stripped[21:close_idx]
+    body = stripped[close_idx + 1:].strip()
+    fields = _parse_logfmt(body) if "=" in body else {}
+    return {"timestamp": timestamp, "tag": tag, "fields": fields, "raw": body}
+
+
 def format_readings(readings: list[Reading]) -> str:
     parts = []
     for r in readings:
-        if r.temp_c is not None:
-            parts.append(f"{r.name}: {r.temp_c:.1f}°C")
+        if r.temp_c is not None and r.status == "idle":
+            parts.append(f"{r.name}={r.temp_c:.1f}C(idle)")
+        elif r.temp_c is not None:
+            parts.append(f"{r.name}={r.temp_c:.1f}C")
         elif r.status == "sleeping":
-            parts.append(f"{r.name}: asleep")
+            parts.append(f"{r.name}=asleep")
+        elif r.status == "idle":
+            parts.append(f"{r.name}=idle")
         else:
-            parts.append(f"{r.name}: n/a")
-    return " | ".join(parts) if parts else "no enabled sensors"
+            parts.append(f"{r.name}=n/a")
+    return "; ".join(parts) if parts else "none"
+
+
+def format_peaks(readings: list[Reading], ping_peaks: dict[str, float]) -> str | None:
+    parts = []
+    for r in readings:
+        peak = ping_peaks.get(r.sensor_id)
+        if peak is not None:
+            parts.append(f"{r.name}={peak:.1f}C")
+    return "; ".join(parts) if parts else None
 
 
 class TempMonitorEngine:
-    """Evaluates periodic heartbeat and threshold spike/recovery events."""
+    """Evaluates periodic heartbeat, spike/recovery context, notifications, and fsync policy."""
 
-    def __init__(self, config: dict, file_logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        config: dict,
+        file_logger: logging.Logger,
+        sys_root: Path = Path("/sys"),
+        proc_root: Path = Path("/proc"),
+        notifier: SustainedHeatNotifier | None = None,
+        nvidia_detail_fn: Callable[[Path], dict[str, dict]] = query_nvidia_details,
+    ) -> None:
         self.config = config
         self.log = file_logger
+        self.sys_root = sys_root
+        self.proc_root = proc_root
+        self.notifier = notifier or SustainedHeatNotifier(log=file_logger)
+        self.nvidia_detail_fn = nvidia_detail_fn
+        self.proc_sampler = ProcessSampler(proc_root)
+        self.prev_cpu_times: tuple[int, int] | None = None
         self.next_ping_at: float = 0.0
         self.in_spike: dict[str, bool] = {}
         self.last_spike_log: dict[str, float] = {}
+        self.spike_started_at: dict[str, float] = {}
+        self.spike_peak: dict[str, float] = {}
         self.peaks: dict[str, float] = {}
+        self.ping_peaks: dict[str, float] = {}
+        self.last_near_limit: bool = False
 
     def log_scan(self, readings: list[Reading]) -> None:
         enabled = [s for s in self.config.get("sensors", []) if s.get("enabled")]
-        self.log.info(
-            "[SCAN] sensors=%d enabled=%d interval=%.1fm poll=%.1fs | %s",
-            len(self.config.get("sensors", [])),
-            len(enabled),
-            self.config["interval_minutes"],
-            self.config["poll_seconds"],
-            format_readings(readings),
+        payload = format_logfmt(
+            sensors=len(self.config.get("sensors", [])),
+            enabled=len(enabled),
+            interval=f"{self.config['interval_minutes']:.1f}m",
+            poll=f"{self.config['poll_seconds']:.1f}s",
+            readings=format_readings(readings),
         )
+        self.log.info("[SCAN] %s", payload)
+        _sync_logger(self.log)
+
+    def recommended_poll_seconds(self) -> float:
+        if self.last_near_limit:
+            return float(self.config.get("fast_poll_seconds", 1.0))
+        return float(self.config.get("poll_seconds", 5.0))
 
     def step(self, readings: list[Reading], now: float | None = None) -> list[str]:
         now = time.monotonic() if now is None else now
@@ -71,38 +222,123 @@ class TempMonitorEngine:
         hysteresis = float(self.config.get("hysteresis_c", 2.0))
         cooldown = float(self.config.get("cooldown_seconds", 60.0))
         interval_s = float(self.config.get("interval_minutes", 5.0)) * 60.0
+        warn_offset = float(self.config.get("warning_offset_c", 5.0))
+        near_margin = float(self.config.get("near_limit_margin_c", 5.0))
 
+        armed_for_procs = False
+        near_limit = False
         for r in readings:
             if r.temp_c is None:
                 continue
             prev_peak = self.peaks.get(r.sensor_id)
             if prev_peak is None or r.temp_c > prev_peak:
                 self.peaks[r.sensor_id] = r.temp_c
+            prev_ping_peak = self.ping_peaks.get(r.sensor_id)
+            if prev_ping_peak is None or r.temp_c > prev_ping_peak:
+                self.ping_peaks[r.sensor_id] = r.temp_c
+            if self.in_spike.get(r.sensor_id):
+                sp = self.spike_peak.get(r.sensor_id)
+                if sp is None or r.temp_c > sp:
+                    self.spike_peak[r.sensor_id] = r.temp_c
 
+            limit = thresholds.get(r.sensor_id)
+            if limit is not None:
+                if r.temp_c >= (limit - warn_offset):
+                    armed_for_procs = True
+                if r.temp_c >= (limit - near_margin):
+                    near_limit = True
+        self.last_near_limit = near_limit
+
+        cpu_times = read_cpu_times(self.proc_root)
+        cpu_load = cpu_load_percent(self.prev_cpu_times, cpu_times)
+        self.prev_cpu_times = cpu_times
+        top_procs = self.proc_sampler.sample(cpu_times[0] if cpu_times else None, armed=armed_for_procs)
+
+        cpu_mhz: int | None = None
+        fans_text: str | None = None
+        nv_details: dict[str, dict] | None = None
+        need_fsync = False
+
+        for r in readings:
+            if r.temp_c is None:
+                continue
             limit = thresholds.get(r.sensor_id)
             if limit is None:
                 continue
 
             spiking = self.in_spike.get(r.sensor_id, False)
             if r.temp_c >= limit:
+                if not spiking:
+                    self.spike_started_at[r.sensor_id] = now
+                    self.spike_peak[r.sensor_id] = r.temp_c
                 last_at = self.last_spike_log.get(r.sensor_id, float("-inf"))
                 if not spiking or (now - last_at) >= cooldown:
-                    msg = f"[SPIKE] {r.name}: {r.temp_c:.1f}°C (threshold >= {limit:.1f}°C)"
-                    self.log.info(msg)
+                    if cpu_mhz is None:
+                        cpu_mhz = read_cpu_freq_mhz(self.sys_root, self.proc_root)
+                        fans = read_fans(self.sys_root)
+                        fans_text = ",".join(fans) if fans else None
+                    nv_fields: dict[str, object] = {}
+                    if r.sensor_id.startswith("nvidia:") and r.status == "ok":
+                        if nv_details is None:
+                            nv_details = self.nvidia_detail_fn(self.sys_root)
+                        det = nv_details.get(r.sensor_id, {})
+                        util = det.get("util", r.gpu_util)
+                        pw = det.get("power_w", r.gpu_power_w)
+                        throttles = det.get("throttles") or []
+                        gprocs = det.get("procs") or []
+                        nv_fields = {
+                            "gpu_util": f"{util:.0f}%" if util is not None else None,
+                            "gpu_w": f"{pw:.1f}" if pw is not None else None,
+                            "gpu_throttle": ",".join(throttles) if throttles else None,
+                            "gpu_procs": ",".join(gprocs[:3]) if gprocs else None,
+                        }
+                    msg = "[SPIKE] " + format_logfmt(
+                        sensor=r.name,
+                        id=r.sensor_id,
+                        temp=f"{r.temp_c:.1f}",
+                        threshold=f"{limit:.1f}",
+                        cpu_load=f"{cpu_load:.1f}%" if cpu_load is not None else None,
+                        cpu_mhz=cpu_mhz,
+                        fans=fans_text,
+                        procs=",".join(top_procs) if top_procs else None,
+                        **nv_fields,
+                    )
+                    self.log.info("%s", msg)
                     events.append(msg)
                     self.in_spike[r.sensor_id] = True
                     self.last_spike_log[r.sensor_id] = now
+                    need_fsync = True
             elif spiking and r.temp_c <= (limit - hysteresis):
-                msg = f"[RECOVER] {r.name}: {r.temp_c:.1f}°C (below {limit - hysteresis:.1f}°C)"
-                self.log.info(msg)
+                started = self.spike_started_at.pop(r.sensor_id, now)
+                peak = self.spike_peak.pop(r.sensor_id, r.temp_c)
+                duration_s = max(0.0, now - started)
+                msg = "[RECOVER] " + format_logfmt(
+                    sensor=r.name,
+                    id=r.sensor_id,
+                    temp=f"{r.temp_c:.1f}",
+                    below=f"{limit - hysteresis:.1f}",
+                    duration_s=f"{duration_s:.0f}",
+                    peak=f"{peak:.1f}",
+                )
+                self.log.info("%s", msg)
                 events.append(msg)
                 self.in_spike[r.sensor_id] = False
+                need_fsync = True
+
+        self.notifier.evaluate(readings, self.config, now=now, top_processes=top_procs)
 
         if now >= self.next_ping_at:
-            msg = f"[PING] {format_readings(readings)}"
-            self.log.info(msg)
+            msg = "[PING] " + format_logfmt(
+                readings=format_readings(readings),
+                peaks=format_peaks(readings, self.ping_peaks),
+            )
+            self.log.info("%s", msg)
             events.append(msg)
+            self.ping_peaks.clear()
             self.next_ping_at = now + interval_s
+
+        if need_fsync:
+            _sync_logger(self.log)
 
         return events
 
@@ -121,6 +357,7 @@ def run_daemon(
     cfg_path: Path | None = None,
     target_log: Path | None = None,
     sys_root: Path = Path("/sys"),
+    proc_root: Path = Path("/proc"),
     stop_check: Callable[[], bool] | None = None,
 ) -> int:
     import signal
@@ -135,8 +372,12 @@ def run_daemon(
         max_bytes=cfg["max_log_bytes"],
         backup_count=cfg["backup_count"],
     )
-    engine = TempMonitorEngine(cfg, file_logger)
-    initial = reader.read(cfg["sensors"], only_enabled=True)
+    engine = TempMonitorEngine(cfg, file_logger, sys_root=sys_root, proc_root=proc_root)
+    initial = reader.read(cfg["sensors"], only_enabled=True, force_nvidia=True)
+    if reader.config_dirty:
+        save_config(cfg, resolved_cfg)
+        reader.config_dirty = False
+        last_mtime = resolved_cfg.stat().st_mtime_ns if resolved_cfg.exists() else last_mtime
     engine.log_scan(initial)
     engine.next_ping_at = time.monotonic() + cfg["interval_minutes"] * 60.0
 
@@ -159,10 +400,19 @@ def run_daemon(
                 engine.config = new_cfg
                 cfg = new_cfg
                 last_mtime = mtime
-                file_logger.info("[CONFIG] Reloaded configuration")
+                file_logger.info("[CONFIG] reloaded=true")
         except (OSError, ValueError):
             pass
-        readings = reader.read(cfg["sensors"], only_enabled=True)
+        readings = reader.read(
+            cfg["sensors"],
+            only_enabled=True,
+            idle_backoff_seconds=float(cfg.get("nvidia_idle_backoff_seconds", 30.0)),
+        )
+        if reader.config_dirty:
+            save_config(cfg, resolved_cfg)
+            reader.config_dirty = False
+            last_mtime = resolved_cfg.stat().st_mtime_ns if resolved_cfg.exists() else last_mtime
+            file_logger.info("[GPU] detected=late_wake")
         engine.step(readings)
-        time.sleep(float(cfg["poll_seconds"]))
+        time.sleep(engine.recommended_poll_seconds())
     return 0

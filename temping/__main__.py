@@ -27,6 +27,10 @@ def main(argv: list[str] | None = None) -> int:
     logs_p = sub.add_parser("logs", help="Show recent temperature log entries")
     logs_p.add_argument("-n", "--lines", type=int, default=30, help="Number of lines to display")
 
+    rep_p = sub.add_parser("report", help="Summarize recent temperature peaks, spikes, and processes")
+    rep_p.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24)")
+    rep_p.add_argument("--json", action="store_true", help="Print report as JSON")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "scan":
@@ -59,6 +63,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         print("\n".join(lines[-max(1, args.lines):]))
+        return 0
+
+    if args.cmd == "report":
+        from .report import build_report, format_report
+
+        rep = build_report(log_path(), hours=args.hours)
+        print(json.dumps(rep, indent=2, ensure_ascii=False) if args.json else format_report(rep))
         return 0
 
     from .gui import run_gui

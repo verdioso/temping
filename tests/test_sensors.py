@@ -1,11 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
-from temping.sensors import SensorReader, discover_hwmon, scan_sensors
+from temping.sensors import SensorReader, discover_hwmon, query_nvidia_details, scan_sensors
 
 
-def _make_fake_sys(root: Path, nvidia_suspended: bool = False) -> None:
+def _make_fake_sys(root: Path, nvidia_suspended: bool = False) -> Path:
     hw10 = root / "class/hwmon/hwmon10"
     (hw10 / "device").mkdir(parents=True)
     (hw10 / "name").write_text("coretemp\n")
@@ -40,7 +41,9 @@ def _make_fake_sys(root: Path, nvidia_suspended: bool = False) -> None:
     pci_nv.mkdir(parents=True)
     (pci_nv.parent / "vendor").write_text("0x10de\n")
     (pci_nv.parent / "class").write_text("0x030000\n")
-    (pci_nv / "runtime_status").write_text("suspended\n" if nvidia_suspended else "active\n")
+    status_file = pci_nv / "runtime_status"
+    status_file.write_text("suspended\n" if nvidia_suspended else "active\n")
+    return status_file
 
 
 class SensorTests(unittest.TestCase):
@@ -66,26 +69,71 @@ class SensorTests(unittest.TestCase):
             self.assertFalse(acpi["enabled"])
             self.assertIn(pkg["id"], by_id)
 
-    def test_sleeping_nvidia_is_not_woken_and_preserved_in_scan(self):
+    def test_sleeping_nvidia_is_not_woken_and_late_wake_upgrades_placeholder(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _make_fake_sys(root, nvidia_suspended=True)
-            existing = {
-                "sensors": [
-                    {
-                        "id": "nvidia:GPU-1234",
-                        "name": "GPU · RTX 5070 Ti",
-                        "driver": "nvidia-smi",
-                        "kind": "nvidia",
-                        "enabled": True,
-                        "threshold_c": 75.0,
-                    }
-                ]
-            }
+            status_file = _make_fake_sys(root, nvidia_suspended=True)
             with patch("temping.sensors.subprocess.run") as mock_run:
-                merged = scan_sensors(existing, sys_root=root)
-                readings = SensorReader(sys_root=root).read(merged, only_enabled=True)
+                sensors = scan_sensors(None, sys_root=root)
             mock_run.assert_not_called()
-            nv = [r for r in readings if r.sensor_id == "nvidia:GPU-1234"][0]
-            self.assertEqual(nv.status, "sleeping")
-            self.assertIsNone(nv.temp_c)
+            nv_cfg = [s for s in sensors if s["kind"] == "nvidia"][0]
+            self.assertEqual(nv_cfg["id"], "nvidia:pci:0000:01:00.0")
+
+            reader = SensorReader(sys_root=root)
+            with patch("temping.sensors.subprocess.run") as mock_run:
+                r1 = reader.read(sensors, only_enabled=True, now=0.0)
+            mock_run.assert_not_called()
+            nv1 = [r for r in r1 if r.sensor_id.startswith("nvidia:")][0]
+            self.assertEqual(nv1.status, "sleeping")
+
+            # GPU wakes up later -> placeholder upgrades to real UUID and reads temperature
+            status_file.write_text("active\n")
+            fake_query = SimpleNamespace(
+                returncode=0,
+                stdout="GPU-ABC, NVIDIA GeForce RTX 5070 Ti, 42.0, 0, 10.5\n",
+            )
+            fake_limits = SimpleNamespace(
+                returncode=0,
+                stdout="GPU Target Temperature Specification : 87 C\n",
+            )
+            with (
+                patch("temping.sensors.shutil.which", return_value="/usr/bin/nvidia-smi"),
+                patch("temping.sensors.subprocess.run", side_effect=[fake_query, fake_limits]),
+            ):
+                r2 = reader.read(sensors, only_enabled=True, now=5.0, idle_backoff_seconds=30.0)
+            self.assertTrue(reader.config_dirty)
+            upgraded = [s for s in sensors if s["kind"] == "nvidia"][0]
+            self.assertEqual(upgraded["id"], "nvidia:GPU-ABC")
+            self.assertEqual(upgraded["threshold_c"], 77.0)
+            nv2 = [r for r in r2 if r.sensor_id == "nvidia:GPU-ABC"][0]
+            self.assertEqual(nv2.temp_c, 42.0)
+
+            # Because util was 0% and temp < threshold - 10, next poll at now=10 backs off without calling nvidia-smi
+            with patch("temping.sensors.subprocess.run") as mock_run:
+                r3 = reader.read(sensors, only_enabled=True, now=10.0, idle_backoff_seconds=30.0)
+            mock_run.assert_not_called()
+            nv3 = [r for r in r3 if r.sensor_id == "nvidia:GPU-ABC"][0]
+            self.assertEqual(nv3.status, "idle")
+            self.assertEqual(nv3.temp_c, 42.0)
+
+    def test_nvidia_details_and_missing_nvidia_smi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_fake_sys(root, nvidia_suspended=False)
+            with patch("temping.sensors.shutil.which", return_value=None):
+                self.assertEqual(query_nvidia_details(root), {})
+            q = SimpleNamespace(
+                returncode=0,
+                stdout="0, GPU-ABC, 98, 115.2, Not Active, Not Active, Active, Not Active, Not Active\n",
+            )
+            pmon = SimpleNamespace(
+                returncode=0,
+                stdout="# gpu pid type sm mem enc dec jpg ofa command\n0 1234 C 95 40 - - - - /usr/bin/llama-server\n",
+            )
+            with (
+                patch("temping.sensors.shutil.which", return_value="/usr/bin/nvidia-smi"),
+                patch("temping.sensors.subprocess.run", side_effect=[q, pmon]),
+            ):
+                details = query_nvidia_details(root)
+            self.assertEqual(details["nvidia:GPU-ABC"]["throttles"], ["hw_thermal"])
+            self.assertEqual(details["nvidia:GPU-ABC"]["procs"], ["llama-server"])
