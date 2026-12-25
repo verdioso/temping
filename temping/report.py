@@ -63,10 +63,18 @@ def build_report(
 
     peaks: dict[str, float] = {}
     spikes: Counter[str] = Counter()
+    interrupted: Counter[str] = Counter()
     spike_seconds: dict[str, float] = {}
     open_spikes: dict[str, datetime] = {}
     proc_counts: Counter[str] = Counter()
     lines_in_window = 0
+    last_ts: datetime | None = None
+
+    def _close_interrupted(close_at: datetime) -> None:
+        for sensor, started in list(open_spikes.items()):
+            spike_seconds[sensor] = spike_seconds.get(sensor, 0.0) + max(0.0, (close_at - started).total_seconds())
+            interrupted[sensor] += 1
+        open_spikes.clear()
 
     for fpath in collect_log_files(target):
         try:
@@ -86,6 +94,9 @@ def build_report(
             lines_in_window += 1
             tag = parsed["tag"]
             fields = parsed["fields"]
+
+            if tag == "SCAN" and open_spikes:
+                _close_interrupted(last_ts or ts)
 
             if tag in ("PING", "SCAN"):
                 if fields.get("peaks"):
@@ -107,8 +118,9 @@ def build_report(
                     if m:
                         sensor, temp_str = m.group(1).strip(), m.group(2)
                 if sensor:
-                    spikes[sensor] += 1
-                    open_spikes.setdefault(sensor, ts)
+                    if sensor not in open_spikes:
+                        spikes[sensor] += 1
+                        open_spikes[sensor] = ts
                     if temp_str:
                         try:
                             t = float(temp_str)
@@ -152,6 +164,8 @@ def build_report(
                         except ValueError:
                             pass
 
+            last_ts = ts
+
     for sensor, started in open_spikes.items():
         spike_seconds[sensor] = spike_seconds.get(sensor, 0.0) + max(0.0, (now_dt - started).total_seconds())
 
@@ -162,6 +176,7 @@ def build_report(
                 "sensor": name,
                 "peak_c": peaks.get(name),
                 "spikes": spikes.get(name, 0),
+                "interrupted": interrupted.get(name, 0),
                 "time_above_threshold_s": round(spike_seconds.get(name, 0.0), 1),
             }
         )
@@ -179,13 +194,19 @@ def format_report(report: dict) -> str:
     if report["events"] == 0:
         return f"No TemPing events found in the last {report['hours']:.0f}h ({report['log_path']})."
     lines = [f"TemPing Report (last {report['hours']:.0f}h, {report['events']} log entries):"]
-    lines.append(f"  {'Sensor':<44} {'Peak':>7} {'Spikes':>7} {'Above Limit':>12}")
-    lines.append("  " + "-" * 74)
+    lines.append(f"  {'Sensor':<44} {'Peak':>7} {'Spikes':>7} {'Above Limit':>14}")
+    lines.append("  " + "-" * 76)
+    any_interrupted = False
     for row in report["sensors"]:
         peak = f"{row['peak_c']:.1f}°C" if row["peak_c"] is not None else "—"
         secs = row["time_above_threshold_s"]
         dur = f"{int(secs // 60)}m {int(secs % 60)}s" if secs >= 60 else f"{secs:.0f}s"
-        lines.append(f"  {row['sensor']:<44} {peak:>7} {row['spikes']:>7} {dur:>12}")
+        if row.get("interrupted", 0) > 0:
+            dur += "*"
+            any_interrupted = True
+        lines.append(f"  {row['sensor']:<44} {peak:>7} {row['spikes']:>7} {dur:>14}")
+    if any_interrupted:
+        lines.append("  * Includes spike(s) interrupted by daemon restart/shutdown (closed at last log entry).")
     if report["top_spike_processes"]:
         procs = ", ".join(f"{p['process']} ({p['count']}x)" for p in report["top_spike_processes"])
         lines.append(f"\n  Most frequent processes during spikes: {procs}")

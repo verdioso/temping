@@ -55,3 +55,26 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(by_name["CPU · Package id 0"]["spikes"], 1)
             self.assertEqual(by_name["CPU · Package id 0"]["time_above_threshold_s"], 10.0)
             self.assertEqual(by_name["GPU · RTX"]["peak_c"], 56.0)
+
+    def test_interrupted_spike_closed_on_restart_and_repeated_spikes_count_as_one_episode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "temping.log"
+            # Spike starts at 20:00:00, repeats at 20:01:00 and 20:02:00 (same episode!),
+            # then machine shuts down abruptly and restarts at 06:00:00 next morning ([SCAN]).
+            log_file.write_text(
+                "2026-12-24 20:00:00 [SPIKE] sensor=\"CPU · Package id 0\" temp=91.0 threshold=90.0 procs=\"llama-server(80.0%)\"\n"
+                "2026-12-24 20:01:00 [SPIKE] sensor=\"CPU · Package id 0\" temp=93.0 threshold=90.0 procs=\"llama-server(82.0%)\"\n"
+                "2026-12-24 20:02:00 [SPIKE] sensor=\"CPU · Package id 0\" temp=92.0 threshold=90.0 procs=\"llama-server(79.0%)\"\n"
+                "2026-12-25 06:00:00 [SCAN] sensors=38 enabled=7 interval=5.0m poll=5.0s readings=\"CPU · Package id 0=45.0C\"\n",
+                encoding="utf-8",
+            )
+            rep = build_report(log_file, hours=24.0, now=datetime(2026, 12, 25, 6, 30, 0))
+            cpu = rep["sensors"][0]
+            # Must count 1 episode (not 3) and close at last log entry 20:02:00 (120s), not 06:30:00 (10.5 hours)
+            self.assertEqual(cpu["spikes"], 1)
+            self.assertEqual(cpu["interrupted"], 1)
+            self.assertEqual(cpu["time_above_threshold_s"], 120.0)
+            self.assertEqual(cpu["peak_c"], 93.0)
+            text = format_report(rep)
+            self.assertIn("2m 0s*", text)
+            self.assertIn("interrupted by daemon restart/shutdown", text)
