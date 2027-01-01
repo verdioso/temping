@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "temping"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight Linux background temperature logger and spike monitor"
 readme = "README.md"
 license = {text = "MIT"}

@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import __version__
 from .config import config_path, log_path, save_config
 from .logger import ensure_initialized
 from .sensors import SensorReader, scan_sensors
@@ -96,7 +97,7 @@ def run_gui(minimized: bool = False) -> int:
     peaks: dict[str, float] = {}
 
     win = QtWidgets.QMainWindow()
-    win.setWindowTitle("TemPing · Temperature Monitor & Logger")
+    win.setWindowTitle(f"TemPing v{__version__} · Temperature Monitor & Logger")
     win.resize(860, 620)
 
     central = QtWidgets.QWidget()
@@ -161,6 +162,9 @@ def run_gui(minimized: bool = False) -> int:
     autostart_row.addWidget(daemon_auto_chk)
     autostart_row.addWidget(tray_auto_chk)
     autostart_row.addStretch()
+    ver_lbl = QtWidgets.QLabel(f"v{__version__}")
+    ver_lbl.setStyleSheet("color: gray;")
+    autostart_row.addWidget(ver_lbl)
 
     # Log tail box
     log_box = QtWidgets.QPlainTextEdit()

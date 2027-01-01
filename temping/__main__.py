@@ -5,6 +5,7 @@ import argparse
 import json
 import sys
 
+from . import __version__
 from .config import config_path, log_path, save_config
 from .logger import ensure_initialized, format_readings, run_daemon
 from .sensors import SensorReader, scan_sensors
@@ -12,6 +13,7 @@ from .sensors import SensorReader, scan_sensors
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="temping", description="TemPing: lightweight Linux temperature logger")
+    parser.add_argument("-V", "--version", action="version", version=f"TemPing {__version__}")
     sub = parser.add_subparsers(dest="cmd")
 
     scan_p = sub.add_parser("scan", help="Discover hardware temperature sensors and update config")
