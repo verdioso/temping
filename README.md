@@ -84,10 +84,12 @@ temping gui --minimized
 ## Example Log Output
 
 ```text
-2026-12-25 01:05:00 [SCAN] sensors=38 enabled=7 interval=5.0m poll=5.0s readings="CPU · Package id 0=71.0C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=52.0C"
-2026-12-25 01:07:15 [SPIKE] sensor="CPU · Package id 0" id="hwmon:coretemp:coretemp.0:temp1_input" temp=91.0 threshold=90.0 cpu_load=68.2% cpu_mhz=4100 procs="llama-server(54.0%),python3(8.5%)"
-2026-12-25 01:07:35 [RECOVER] sensor="CPU · Package id 0" id="hwmon:coretemp:coretemp.0:temp1_input" temp=86.5 below=88.0 duration_s=20 peak=92.5
-2026-12-25 01:10:00 [PING] readings="CPU · Package id 0=74.0C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=54.0C" peaks="CPU · Package id 0=92.5C; GPU · NVIDIA GeForce RTX 5070 Ti Laptop GPU=58.0C"
+2027-01-01 04:49:49 [SPIKE] sensor="CPU · Package id 0" id=hwmon:coretemp:coretemp.0:temp1_input temp=90.0 threshold=90.0 cpu_load=7.5% cpu_mhz=2126 procs=basalt(6.0%),kwin_wayland(0.5%),tuxedo-control-(0.3%)
+2027-01-01 04:50:09 [RECOVER] sensor="CPU · Package id 0" id=hwmon:coretemp:coretemp.0:temp1_input temp=88.0 below=88.0 duration_s=20 peak=97.0
+2027-01-01 04:50:10 [SPIKE] sensor="CPU · Package id 0" id=hwmon:coretemp:coretemp.0:temp1_input temp=94.0 threshold=90.0 cpu_load=14.0% cpu_mhz=2034 procs=basalt(12.1%),kwin_wayland(0.4%),kswapd0(0.2%)
+2027-01-01 04:50:21 [RECOVER] sensor="CPU · Package id 0" id=hwmon:coretemp:coretemp.0:temp1_input temp=83.0 below=88.0 duration_s=10 peak=96.0
+2027-01-01 04:50:46 [NOTIFY] sensor="CPU · Package id 0" temp=93.0 duration_s=20
+2027-01-01 04:51:20 [RECOVER] sensor="CPU · Package id 0" id=hwmon:coretemp:coretemp.0:temp1_input temp=66.0 below=88.0 duration_s=13 peak=94.0
 ```
 
 ## Example `temping report` Output
