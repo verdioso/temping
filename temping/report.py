@@ -14,23 +14,28 @@ _LEGACY_SPIKE_RE = re.compile(r"^(.+?):\s*(-?\d+(?:\.\d+)?)°C\s*\(threshold")
 _PROC_NAME_RE = re.compile(r"^([^(]+)")
 
 
-_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-\d+)?$")
 
 
 def collect_log_files(base_log: Path) -> list[Path]:
-    """Return rotated logs ordered oldest -> newest (supports numeric and YYYY-MM-DD backups)."""
+    """Return rotated logs ordered oldest -> newest (supports numeric and YYYY-MM-DD[-N] backups)."""
     if not base_log.parent.exists():
         return []
     numeric_backups: list[tuple[int, Path]] = []
-    dated_backups: list[tuple[str, Path]] = []
+    dated_backups: list[tuple[tuple[str, int], Path]] = []
     for p in base_log.parent.glob(f"{base_log.name}.*"):
         suffix = p.name[len(base_log.name) + 1:]
         if suffix.isdigit():
             numeric_backups.append((int(suffix), p))
         elif _DATE_SUFFIX_RE.match(suffix):
-            dated_backups.append((suffix, p))
+            if len(suffix) == 10:
+                key = (suffix, 1)
+            else:
+                date_part, seq = suffix.rsplit("-", 1)
+                key = (date_part, int(seq))
+            dated_backups.append((key, p))
     files = [p for _, p in sorted(numeric_backups, reverse=True)]
-    files.extend(p for _, p in sorted(dated_backups))
+    files.extend(p for _, p in sorted(dated_backups, key=lambda item: item[0]))
     if base_log.exists():
         files.append(base_log)
     return files

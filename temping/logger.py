@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
-from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
+from datetime import datetime
+from logging.handlers import BaseRotatingHandler, RotatingFileHandler
 from pathlib import Path
 from typing import Callable
 
@@ -48,8 +50,50 @@ class SyncingRotatingFileHandler(RotatingFileHandler):
             self.release()
 
 
-class SyncingTimedRotatingFileHandler(TimedRotatingFileHandler):
-    """TimedRotatingFileHandler that fsyncs the directory on new files and flushes/fsyncs on demand."""
+_DATE_BACKUP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-\d+)?$")
+
+
+def _read_first_entry_dt(path: Path) -> datetime | None:
+    """Return the timestamp of the first parseable entry in a TemPing log file."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for _ in range(100):
+                line = handle.readline()
+                if not line:
+                    break
+                parsed = parse_log_line(line)
+                if not parsed:
+                    continue
+                try:
+                    return datetime.strptime(parsed["timestamp"], "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+    except OSError:
+        return None
+    return None
+
+
+class SyncingTimedRotatingFileHandler(BaseRotatingHandler):
+    """Calendar-age + size-capped rotating handler that survives restarts/reboots."""
+
+    def __init__(
+        self,
+        filename: str | os.PathLike,
+        rotation_days: int = 7,
+        max_bytes: int = 5 * 1024 * 1024,
+        backup_count: int = 5,
+        encoding: str = "utf-8",
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.rotation_days = max(0, int(rotation_days))
+        self.max_bytes = max(0, int(max_bytes))
+        self.backup_count = max(0, int(backup_count))
+        self._now_fn = now_fn or datetime.now
+        target = Path(filename)
+        self._start_dt: datetime | None = _read_first_entry_dt(target) if target.exists() else None
+        super().__init__(filename, mode="a", encoding=encoding, delay=False)
+        if self._needs_rollover(pending_bytes=0):
+            self.doRollover()
 
     def _open(self):
         existed = Path(self.baseFilename).exists()
@@ -70,12 +114,84 @@ class SyncingTimedRotatingFileHandler(TimedRotatingFileHandler):
         finally:
             self.release()
 
+    def _needs_rollover(self, pending_bytes: int = 0) -> bool:
+        path = Path(self.baseFilename)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return False
+        if size == 0:
+            return False
+        if self.rotation_days > 0:
+            if self._start_dt is None:
+                self._start_dt = _read_first_entry_dt(path)
+            if self._start_dt is not None:
+                age_s = (self._now_fn() - self._start_dt).total_seconds()
+                if age_s >= self.rotation_days * 86400:
+                    return True
+        if self.max_bytes > 0 and (size + pending_bytes) >= self.max_bytes:
+            return True
+        return False
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        if self.stream is None:
+            self.stream = self._open()
+        msg = f"{self.format(record)}\n"
+        pending = len(msg.encode(self.encoding or "utf-8", errors="replace"))
+        return 1 if self._needs_rollover(pending_bytes=pending) else 0
+
+    def _prune_backups(self) -> None:
+        base = Path(self.baseFilename)
+        dated: list[tuple[tuple[str, int], Path]] = []
+        for p in base.parent.glob(f"{base.name}.*"):
+            suffix = p.name[len(base.name) + 1:]
+            if not _DATE_BACKUP_RE.match(suffix):
+                continue
+            if len(suffix) == 10:
+                key = (suffix, 1)
+            else:
+                date_part, seq = suffix.rsplit("-", 1)
+                key = (date_part, int(seq))
+            dated.append((key, p))
+        dated.sort(key=lambda item: item[0])
+        while len(dated) > self.backup_count:
+            _, oldest = dated.pop(0)
+            try:
+                oldest.unlink()
+            except OSError:
+                pass
+
+    def doRollover(self) -> None:
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        base = Path(self.baseFilename)
+        if base.exists():
+            date_str = (self._start_dt or self._now_fn()).strftime("%Y-%m-%d")
+            dest = Path(f"{self.baseFilename}.{date_str}")
+            idx = 2
+            while dest.exists():
+                dest = Path(f"{self.baseFilename}.{date_str}-{idx}")
+                idx += 1
+            os.replace(base, dest)
+            self._prune_backups()
+        self._start_dt = None
+        if not self.delay:
+            self.stream = self._open()
+        _fsync_dir(base.parent)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        if self._start_dt is None:
+            self._start_dt = datetime.fromtimestamp(record.created)
+
 
 def build_file_logger(
     target_log: Path,
     max_bytes: int,
     backup_count: int,
     rotation_days: int = 7,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> logging.Logger:
     target_log.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(f"temping.file.{target_log}")
@@ -87,12 +203,12 @@ def build_file_logger(
     if rotation_days > 0:
         handler: logging.FileHandler = SyncingTimedRotatingFileHandler(
             target_log,
-            when="D",
-            interval=rotation_days,
-            backupCount=backup_count,
+            rotation_days=rotation_days,
+            max_bytes=max_bytes,
+            backup_count=backup_count,
             encoding="utf-8",
+            now_fn=now_fn,
         )
-        handler.suffix = "%Y-%m-%d"
     else:
         handler = SyncingRotatingFileHandler(
             target_log,
@@ -373,10 +489,10 @@ class TempMonitorEngine:
             elif spiking and r.temp_c <= (limit - hysteresis):
                 rec_start = self.recover_since.setdefault(r.sensor_id, now)
                 if (now - rec_start) >= recovery_hold:
-                    started = self.spike_started_at.pop(r.sensor_id, now)
+                    started = self.spike_started_at.pop(r.sensor_id, rec_start)
                     peak = self.spike_peak.pop(r.sensor_id, r.temp_c)
                     self.recover_since.pop(r.sensor_id, None)
-                    duration_s = max(0.0, now - started)
+                    duration_s = max(0.0, rec_start - started)
                     msg = "[RECOVER] " + format_logfmt(
                         sensor=r.name,
                         id=r.sensor_id,

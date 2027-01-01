@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 from temping.config import DEFAULT_CONFIG
@@ -103,7 +104,7 @@ class LoggerTests(unittest.TestCase):
                 ev4b = engine.step([Reading("cpu", "CPU", "coretemp", 77.0)], now=35.0)
                 self.assertEqual(ev4b, [])
 
-                # t=40: held 10s continuously <= 78°C -> RECOVER with duration_s=30 and peak=84.5
+                # t=40: held 10s continuously <= 78°C -> RECOVER with duration_s=20 (up to t=30 recover_since) and peak=84.5
                 ev4 = engine.step([Reading("cpu", "CPU", "coretemp", 76.5)], now=40.0)
                 self.assertEqual(len(ev4), 1)
                 self.assertIn("[RECOVER]", ev4[0])
@@ -119,7 +120,7 @@ class LoggerTests(unittest.TestCase):
 
             parsed = [parse_log_line(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([p["tag"] for p in parsed], ["PING", "SPIKE", "RECOVER", "PING"])
-            self.assertEqual(parsed[2]["fields"]["duration_s"], "30")
+            self.assertEqual(parsed[2]["fields"]["duration_s"], "20")
             self.assertEqual(parsed[2]["fields"]["peak"], "84.5")
             self.assertEqual(parsed[3]["fields"]["readings"], "CPU=70.0C")
             self.assertEqual(parsed[3]["fields"]["peaks"], "CPU=84.5C")
@@ -164,8 +165,8 @@ class LoggerTests(unittest.TestCase):
             spike_logger = build_file_logger(spike_file, max_bytes=65536, backup_count=2, rotation_days=7)
             engine.spike_log = spike_logger
             self.assertIsInstance(spike_logger.handlers[0], SyncingTimedRotatingFileHandler)
-            self.assertEqual(spike_logger.handlers[0].interval, 7 * 86400)
-            self.assertEqual(spike_logger.handlers[0].suffix, "%Y-%m-%d")
+            self.assertEqual(spike_logger.handlers[0].rotation_days, 7)
+            self.assertEqual(spike_logger.handlers[0].max_bytes, 65536)
 
             with patch("temping.logger.read_fans", return_value=["tccd/cpu:65%", "tccd/gpu1:65%"]), \
                  patch("temping.logger.time.sleep"):
@@ -188,4 +189,48 @@ class LoggerTests(unittest.TestCase):
 
             self.assertEqual([p["tag"] for p in spike_parsed], ["SPIKE", "RECOVER"])
             self.assertEqual(spike_parsed[0]["fields"]["fans"], "tccd/cpu:65%,tccd/gpu1:65%")
-            self.assertEqual(spike_parsed[1]["fields"]["duration_s"], "20")
+            self.assertEqual(spike_parsed[1]["fields"]["duration_s"], "10")
+
+    def test_calendar_rotation_across_restarts_and_size_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            now_dt = datetime(2027, 1, 1, 15, 0, 0)
+            for name in ("temping.log", "spikes.log"):
+                fpath = tpath / name
+                # First entry is 8 days old; last entry is from yesterday (simulating recent reboot/write)
+                fpath.write_text(
+                    "2026-12-24 10:00:00 [SCAN] sensors=1 enabled=1\n"
+                    "2026-12-31 23:55:00 [PING] readings=\"CPU=50.0C\"\n",
+                    encoding="utf-8",
+                )
+                lg = build_file_logger(
+                    fpath,
+                    max_bytes=65536,
+                    backup_count=5,
+                    rotation_days=7,
+                    now_fn=lambda: now_dt,
+                )
+                backup = tpath / f"{name}.2026-12-24"
+                self.assertTrue(backup.exists(), f"{backup} should have rotated on restart")
+                self.assertEqual(fpath.read_text(encoding="utf-8"), "")
+                lg.info("[PING] readings=\"CPU=45.0C\"")
+                for h in list(lg.handlers):
+                    h.close()
+                    lg.removeHandler(h)
+
+            # Verify size limit triggers rollover even within 7 days and keeps same-day backups distinct
+            size_log = tpath / "size.log"
+            size_log.write_text("2027-01-01 12:00:00 [PING] readings=\"CPU=50.0C\"\n", encoding="utf-8")
+            lg = build_file_logger(
+                size_log,
+                max_bytes=64,
+                backup_count=5,
+                rotation_days=7,
+                now_fn=lambda: now_dt,
+            )
+            lg.info("[PING] readings=\"CPU=51.0C\"")
+            lg.info("[PING] readings=\"CPU=52.0C\"")
+            for h in list(lg.handlers):
+                h.close()
+                lg.removeHandler(h)
+            self.assertTrue((tpath / "size.log.2027-01-01").exists())
