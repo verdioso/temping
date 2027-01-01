@@ -24,7 +24,25 @@ class SysinfoAndNotifyTests(unittest.TestCase):
             (sysfs / "devices/system/cpu/cpufreq/policy0/scaling_cur_freq").write_text("3600000\n")
 
             self.assertEqual(read_cpu_freq_mhz(sysfs, proc), 3600)
-            self.assertEqual(read_fans(sysfs), [])
+            self.assertEqual(read_fans(sysfs, include_tccd=False), [])
+
+            # PWM duty cycle fallback when fan*_input is missing
+            pwm_dir = sysfs / "class/hwmon/hwmon0"
+            pwm_dir.mkdir(parents=True)
+            (pwm_dir / "name").write_text("asus\n")
+            (pwm_dir / "pwm1").write_text("128\n")
+            self.assertEqual(read_fans(sysfs, include_tccd=False), ["asus/pwm1:50%"])
+
+            # TUXEDO Control Center read-only D-Bus fallback
+            from types import SimpleNamespace
+            from unittest.mock import patch
+            from temping.sysinfo import _read_tccd_fans
+            fake_out = 's "{\\"cpu\\":{\\"speed\\":{\\"data\\":65},\\"speedRPM\\":{\\"data\\":-1}},\\"gpu1\\":{\\"speed\\":{\\"data\\":-1},\\"speedRPM\\":{\\"data\\":3200}},\\"gpu2\\":{\\"speed\\":{\\"data\\":-1},\\"speedRPM\\":{\\"data\\":-1}}}"\n'
+            with (
+                patch("shutil.which", return_value="/usr/bin/busctl"),
+                patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=fake_out)),
+            ):
+                self.assertEqual(_read_tccd_fans(), ["tccd/cpu:65%", "tccd/gpu1:3200rpm"])
 
             sampler = ProcessSampler(proc)
             t1 = read_cpu_times(proc)

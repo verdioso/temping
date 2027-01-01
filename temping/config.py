@@ -15,6 +15,7 @@ DEFAULT_CONFIG: dict = {
     "near_limit_margin_c": 5.0,
     "cooldown_seconds": 60.0,
     "hysteresis_c": 2.0,
+    "recovery_hold_seconds": 10.0,
     "nvidia_idle_backoff_seconds": 30.0,
     "warning_offset_c": 5.0,
     "warning_duration_seconds": 20.0,
@@ -52,6 +53,7 @@ def validate_config(data: dict) -> dict:
     near_margin = float(data.get("near_limit_margin_c", 5.0))
     cooldown = float(data.get("cooldown_seconds", 60.0))
     hysteresis = float(data.get("hysteresis_c", 2.0))
+    recovery_hold = float(data.get("recovery_hold_seconds", 10.0))
     nv_backoff = float(data.get("nvidia_idle_backoff_seconds", 30.0))
     warn_offset = float(data.get("warning_offset_c", 5.0))
     warn_duration = float(data.get("warning_duration_seconds", 20.0))
@@ -60,8 +62,8 @@ def validate_config(data: dict) -> dict:
     backups = int(data.get("backup_count", 5))
     if interval <= 0 or poll <= 0 or fast_poll <= 0:
         raise ValueError("interval_minutes, poll_seconds, and fast_poll_seconds must be > 0")
-    if cooldown < 0 or hysteresis < 0 or nv_backoff < 0 or near_margin < 0:
-        raise ValueError("cooldown, hysteresis, backoff, and margin values must be >= 0")
+    if cooldown < 0 or hysteresis < 0 or recovery_hold < 0 or nv_backoff < 0 or near_margin < 0:
+        raise ValueError("cooldown, hysteresis, recovery_hold, backoff, and margin values must be >= 0")
     if warn_offset < 0 or warn_duration < 0:
         raise ValueError("warning_offset_c and warning_duration_seconds must be >= 0")
     if max_bytes < 4096 or backups < 0:
@@ -98,6 +100,7 @@ def validate_config(data: dict) -> dict:
         "near_limit_margin_c": near_margin,
         "cooldown_seconds": cooldown,
         "hysteresis_c": hysteresis,
+        "recovery_hold_seconds": recovery_hold,
         "nvidia_idle_backoff_seconds": nv_backoff,
         "warning_offset_c": warn_offset,
         "warning_duration_seconds": warn_duration,

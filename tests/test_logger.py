@@ -18,6 +18,7 @@ class LoggerTests(unittest.TestCase):
             "near_limit_margin_c": 5.0,
             "cooldown_seconds": 60.0,
             "hysteresis_c": 2.0,
+            "recovery_hold_seconds": 10.0,
             "notify_enabled": False,
             "sensors": [
                 {
@@ -61,7 +62,7 @@ class LoggerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             engine, log_file = self._engine(tpath)
-            with patch("temping.logger.os.fsync") as mock_fsync:
+            with patch("temping.logger.os.fsync") as mock_fsync, patch("temping.logger.time.sleep") as mock_sleep:
                 # t=0: normal reading -> initial ping
                 ev0 = engine.step([Reading("cpu", "CPU", "coretemp", 65.0)], now=0.0)
                 self.assertEqual(len(ev0), 1)
@@ -87,8 +88,16 @@ class LoggerTests(unittest.TestCase):
                 ev3 = engine.step([Reading("cpu", "CPU", "coretemp", 79.0)], now=25.0)
                 self.assertEqual(ev3, [])
 
-                # t=30: <= 78°C -> RECOVER with duration_s=20 and peak=84.5
-                ev4 = engine.step([Reading("cpu", "CPU", "coretemp", 77.5)], now=30.0)
+                # t=30: <= 78°C starts recovery hold timer (must hold 10s before [RECOVER])
+                ev4a = engine.step([Reading("cpu", "CPU", "coretemp", 77.5)], now=30.0)
+                self.assertEqual(ev4a, [])
+
+                # t=35: still below 78°C, only 5s elapsed -> still waiting
+                ev4b = engine.step([Reading("cpu", "CPU", "coretemp", 77.0)], now=35.0)
+                self.assertEqual(ev4b, [])
+
+                # t=40: held 10s continuously <= 78°C -> RECOVER with duration_s=30 and peak=84.5
+                ev4 = engine.step([Reading("cpu", "CPU", "coretemp", 76.5)], now=40.0)
                 self.assertEqual(len(ev4), 1)
                 self.assertIn("[RECOVER]", ev4[0])
 
@@ -103,7 +112,7 @@ class LoggerTests(unittest.TestCase):
 
             parsed = [parse_log_line(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([p["tag"] for p in parsed], ["PING", "SPIKE", "RECOVER", "PING"])
-            self.assertEqual(parsed[2]["fields"]["duration_s"], "20")
+            self.assertEqual(parsed[2]["fields"]["duration_s"], "30")
             self.assertEqual(parsed[2]["fields"]["peak"], "84.5")
             self.assertEqual(parsed[3]["fields"]["readings"], "CPU=70.0C")
             self.assertEqual(parsed[3]["fields"]["peaks"], "CPU=84.5C")
@@ -112,7 +121,8 @@ class LoggerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             engine, log_file = self._engine(Path(tmp))
             engine.next_ping_at = 999.0
-            ev = engine.step([Reading("nvidia:GPU-1", "GPU · RTX", "nvidia-smi", 78.0, "ok", 99.0, 110.5)], now=1.0)
+            with patch("temping.logger.time.sleep"):
+                ev = engine.step([Reading("nvidia:GPU-1", "GPU · RTX", "nvidia-smi", 78.0, "ok", 99.0, 110.5)], now=1.0)
             self.assertEqual(len(ev), 1)
             parsed = parse_log_line("2026-12-25 01:00:00 " + ev[0])
             self.assertEqual(parsed["fields"]["gpu_util"], "99%")

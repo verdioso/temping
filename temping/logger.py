@@ -194,6 +194,7 @@ class TempMonitorEngine:
         self.last_spike_log: dict[str, float] = {}
         self.spike_started_at: dict[str, float] = {}
         self.spike_peak: dict[str, float] = {}
+        self.recover_since: dict[str, float] = {}
         self.peaks: dict[str, float] = {}
         self.ping_peaks: dict[str, float] = {}
         self.last_near_limit: bool = False
@@ -220,6 +221,7 @@ class TempMonitorEngine:
         events: list[str] = []
         thresholds = {s["id"]: s.get("threshold_c") for s in self.config.get("sensors", [])}
         hysteresis = float(self.config.get("hysteresis_c", 2.0))
+        recovery_hold = float(self.config.get("recovery_hold_seconds", 10.0))
         cooldown = float(self.config.get("cooldown_seconds", 60.0))
         interval_s = float(self.config.get("interval_minutes", 5.0)) * 60.0
         warn_offset = float(self.config.get("warning_offset_c", 5.0))
@@ -268,11 +270,22 @@ class TempMonitorEngine:
 
             spiking = self.in_spike.get(r.sensor_id, False)
             if r.temp_c >= limit:
+                self.recover_since.pop(r.sensor_id, None)
                 if not spiking:
                     self.spike_started_at[r.sensor_id] = now
                     self.spike_peak[r.sensor_id] = r.temp_c
                 last_at = self.last_spike_log.get(r.sensor_id, float("-inf"))
                 if not spiking or (now - last_at) >= cooldown:
+                    if not top_procs:
+                        # Sudden jump straight into spike before warning baseline existed:
+                        # take a short 0.25s delta sample so procs is always captured.
+                        time.sleep(0.25)
+                        cpu_times_2 = read_cpu_times(self.proc_root)
+                        if cpu_times_2 is not None:
+                            if cpu_load is None:
+                                cpu_load = cpu_load_percent(cpu_times, cpu_times_2)
+                            self.prev_cpu_times = cpu_times_2
+                            top_procs = self.proc_sampler.sample(cpu_times_2[0], armed=True)
                     if cpu_mhz is None:
                         cpu_mhz = read_cpu_freq_mhz(self.sys_root, self.proc_root)
                         fans = read_fans(self.sys_root)
@@ -309,21 +322,26 @@ class TempMonitorEngine:
                     self.last_spike_log[r.sensor_id] = now
                     need_fsync = True
             elif spiking and r.temp_c <= (limit - hysteresis):
-                started = self.spike_started_at.pop(r.sensor_id, now)
-                peak = self.spike_peak.pop(r.sensor_id, r.temp_c)
-                duration_s = max(0.0, now - started)
-                msg = "[RECOVER] " + format_logfmt(
-                    sensor=r.name,
-                    id=r.sensor_id,
-                    temp=f"{r.temp_c:.1f}",
-                    below=f"{limit - hysteresis:.1f}",
-                    duration_s=f"{duration_s:.0f}",
-                    peak=f"{peak:.1f}",
-                )
-                self.log.info("%s", msg)
-                events.append(msg)
-                self.in_spike[r.sensor_id] = False
-                need_fsync = True
+                rec_start = self.recover_since.setdefault(r.sensor_id, now)
+                if (now - rec_start) >= recovery_hold:
+                    started = self.spike_started_at.pop(r.sensor_id, now)
+                    peak = self.spike_peak.pop(r.sensor_id, r.temp_c)
+                    self.recover_since.pop(r.sensor_id, None)
+                    duration_s = max(0.0, now - started)
+                    msg = "[RECOVER] " + format_logfmt(
+                        sensor=r.name,
+                        id=r.sensor_id,
+                        temp=f"{r.temp_c:.1f}",
+                        below=f"{limit - hysteresis:.1f}",
+                        duration_s=f"{duration_s:.0f}",
+                        peak=f"{peak:.1f}",
+                    )
+                    self.log.info("%s", msg)
+                    events.append(msg)
+                    self.in_spike[r.sensor_id] = False
+                    need_fsync = True
+            elif spiking:
+                self.recover_since.pop(r.sensor_id, None)
 
         self.notifier.evaluate(readings, self.config, now=now, top_processes=top_procs)
 
