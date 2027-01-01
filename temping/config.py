@@ -20,6 +20,7 @@ DEFAULT_CONFIG: dict = {
     "warning_offset_c": 5.0,
     "warning_duration_seconds": 20.0,
     "notify_enabled": True,
+    "log_rotation_days": 7,
     "max_log_bytes": 5 * 1024 * 1024,
     "backup_count": 5,
     "sensors": [],
@@ -44,6 +45,10 @@ def log_path() -> Path:
     return state_dir() / "temping.log"
 
 
+def spikes_log_path() -> Path:
+    return state_dir() / "spikes.log"
+
+
 def validate_config(data: dict) -> dict:
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("Unsupported config format (expected version=1)")
@@ -58,6 +63,7 @@ def validate_config(data: dict) -> dict:
     warn_offset = float(data.get("warning_offset_c", 5.0))
     warn_duration = float(data.get("warning_duration_seconds", 20.0))
     notify_enabled = bool(data.get("notify_enabled", True))
+    rotation_days = int(data.get("log_rotation_days", 7))
     max_bytes = int(data.get("max_log_bytes", 5 * 1024 * 1024))
     backups = int(data.get("backup_count", 5))
     if interval <= 0 or poll <= 0 or fast_poll <= 0:
@@ -66,6 +72,8 @@ def validate_config(data: dict) -> dict:
         raise ValueError("cooldown, hysteresis, recovery_hold, backoff, and margin values must be >= 0")
     if warn_offset < 0 or warn_duration < 0:
         raise ValueError("warning_offset_c and warning_duration_seconds must be >= 0")
+    if rotation_days < 0:
+        raise ValueError("log_rotation_days must be >= 0")
     if max_bytes < 4096 or backups < 0:
         raise ValueError("Invalid log rotation limits")
     sensors = data.get("sensors", [])
@@ -105,6 +113,7 @@ def validate_config(data: dict) -> dict:
         "warning_offset_c": warn_offset,
         "warning_duration_seconds": warn_duration,
         "notify_enabled": notify_enabled,
+        "log_rotation_days": rotation_days,
         "max_log_bytes": max_bytes,
         "backup_count": backups,
         "sensors": cleaned,

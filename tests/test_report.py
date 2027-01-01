@@ -78,3 +78,28 @@ class ReportTests(unittest.TestCase):
             text = format_report(rep)
             self.assertIn("2m 0s*", text)
             self.assertIn("interrupted by daemon restart/shutdown", text)
+
+    def test_weekly_dated_rotated_logs_are_collected_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "temping.log"
+            week1 = Path(tmp) / "temping.log.2026-12-18"
+            week2 = Path(tmp) / "temping.log.2026-12-25"
+            week1.write_text(
+                "2026-12-24 12:00:00 [SPIKE] sensor=\"CPU\" temp=91.0 threshold=90.0\n"
+                "2026-12-24 12:00:15 [RECOVER] sensor=\"CPU\" temp=87.0 below=88.0 duration_s=15 peak=91.0\n",
+                encoding="utf-8",
+            )
+            week2.write_text(
+                "2026-12-24 18:00:00 [SPIKE] sensor=\"CPU\" temp=94.0 threshold=90.0\n"
+                "2026-12-24 18:00:20 [RECOVER] sensor=\"CPU\" temp=86.0 below=88.0 duration_s=20 peak=94.0\n",
+                encoding="utf-8",
+            )
+            log_file.write_text(
+                "2026-12-24 22:00:00 [PING] readings=\"CPU=70.0C\" peaks=\"CPU=75.0C\"\n",
+                encoding="utf-8",
+            )
+            rep = build_report(log_file, hours=24.0, now=datetime(2026, 12, 25, 1, 0, 0))
+            cpu = rep["sensors"][0]
+            self.assertEqual(cpu["spikes"], 2)
+            self.assertEqual(cpu["time_above_threshold_s"], 35.0)
+            self.assertEqual(cpu["peak_c"], 94.0)

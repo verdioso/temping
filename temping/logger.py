@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from logging.handlers import RotatingFileHandler
+from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 from pathlib import Path
 from typing import Callable
 
@@ -48,7 +48,35 @@ class SyncingRotatingFileHandler(RotatingFileHandler):
             self.release()
 
 
-def build_file_logger(target_log: Path, max_bytes: int, backup_count: int) -> logging.Logger:
+class SyncingTimedRotatingFileHandler(TimedRotatingFileHandler):
+    """TimedRotatingFileHandler that fsyncs the directory on new files and flushes/fsyncs on demand."""
+
+    def _open(self):
+        existed = Path(self.baseFilename).exists()
+        stream = super()._open()
+        if not existed:
+            _fsync_dir(Path(self.baseFilename).parent)
+        return stream
+
+    def sync_now(self) -> None:
+        self.acquire()
+        try:
+            if self.stream:
+                self.stream.flush()
+                try:
+                    os.fsync(self.stream.fileno())
+                except OSError:
+                    pass
+        finally:
+            self.release()
+
+
+def build_file_logger(
+    target_log: Path,
+    max_bytes: int,
+    backup_count: int,
+    rotation_days: int = 7,
+) -> logging.Logger:
     target_log.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(f"temping.file.{target_log}")
     logger.setLevel(logging.INFO)
@@ -56,12 +84,22 @@ def build_file_logger(target_log: Path, max_bytes: int, backup_count: int) -> lo
     for h in list(logger.handlers):
         logger.removeHandler(h)
         h.close()
-    handler = SyncingRotatingFileHandler(
-        target_log,
-        maxBytes=max_bytes,
-        backupCount=backup_count,
-        encoding="utf-8",
-    )
+    if rotation_days > 0:
+        handler: logging.FileHandler = SyncingTimedRotatingFileHandler(
+            target_log,
+            when="D",
+            interval=rotation_days,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        handler.suffix = "%Y-%m-%d"
+    else:
+        handler = SyncingRotatingFileHandler(
+            target_log,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
     handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logger.addHandler(handler)
     return logger
@@ -69,7 +107,7 @@ def build_file_logger(target_log: Path, max_bytes: int, backup_count: int) -> lo
 
 def _sync_logger(logger: logging.Logger) -> None:
     for h in logger.handlers:
-        if isinstance(h, SyncingRotatingFileHandler):
+        if isinstance(h, (SyncingRotatingFileHandler, SyncingTimedRotatingFileHandler)):
             h.sync_now()
 
 
@@ -180,9 +218,11 @@ class TempMonitorEngine:
         proc_root: Path = Path("/proc"),
         notifier: SustainedHeatNotifier | None = None,
         nvidia_detail_fn: Callable[[Path], dict[str, dict]] = query_nvidia_details,
+        spike_logger: logging.Logger | None = None,
     ) -> None:
         self.config = config
         self.log = file_logger
+        self.spike_log = spike_logger
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.notifier = notifier or SustainedHeatNotifier(log=file_logger)
@@ -257,9 +297,18 @@ class TempMonitorEngine:
         top_procs = self.proc_sampler.sample(cpu_times[0] if cpu_times else None, armed=armed_for_procs)
 
         cpu_mhz: int | None = None
+        fans_fetched = False
         fans_text: str | None = None
         nv_details: dict[str, dict] | None = None
         need_fsync = False
+
+        def _get_fans() -> str | None:
+            nonlocal fans_fetched, fans_text
+            if not fans_fetched:
+                fans = read_fans(self.sys_root)
+                fans_text = ",".join(fans) if fans else None
+                fans_fetched = True
+            return fans_text
 
         for r in readings:
             if r.temp_c is None:
@@ -288,8 +337,6 @@ class TempMonitorEngine:
                             top_procs = self.proc_sampler.sample(cpu_times_2[0], armed=True)
                     if cpu_mhz is None:
                         cpu_mhz = read_cpu_freq_mhz(self.sys_root, self.proc_root)
-                        fans = read_fans(self.sys_root)
-                        fans_text = ",".join(fans) if fans else None
                     nv_fields: dict[str, object] = {}
                     if r.sensor_id.startswith("nvidia:") and r.status == "ok":
                         if nv_details is None:
@@ -312,11 +359,13 @@ class TempMonitorEngine:
                         threshold=f"{limit:.1f}",
                         cpu_load=f"{cpu_load:.1f}%" if cpu_load is not None else None,
                         cpu_mhz=cpu_mhz,
-                        fans=fans_text,
+                        fans=_get_fans(),
                         procs=",".join(top_procs) if top_procs else None,
                         **nv_fields,
                     )
                     self.log.info("%s", msg)
+                    if self.spike_log is not None:
+                        self.spike_log.info("%s", msg)
                     events.append(msg)
                     self.in_spike[r.sensor_id] = True
                     self.last_spike_log[r.sensor_id] = now
@@ -335,8 +384,11 @@ class TempMonitorEngine:
                         below=f"{limit - hysteresis:.1f}",
                         duration_s=f"{duration_s:.0f}",
                         peak=f"{peak:.1f}",
+                        fans=_get_fans(),
                     )
                     self.log.info("%s", msg)
+                    if self.spike_log is not None:
+                        self.spike_log.info("%s", msg)
                     events.append(msg)
                     self.in_spike[r.sensor_id] = False
                     need_fsync = True
@@ -349,6 +401,7 @@ class TempMonitorEngine:
             msg = "[PING] " + format_logfmt(
                 readings=format_readings(readings),
                 peaks=format_peaks(readings, self.ping_peaks),
+                fans=_get_fans(),
             )
             self.log.info("%s", msg)
             events.append(msg)
@@ -357,6 +410,8 @@ class TempMonitorEngine:
 
         if need_fsync:
             _sync_logger(self.log)
+            if self.spike_log is not None:
+                _sync_logger(self.spike_log)
 
         return events
 
@@ -385,12 +440,27 @@ def run_daemon(
     cfg = ensure_initialized(resolved_cfg, sys_root=sys_root)
     last_mtime = resolved_cfg.stat().st_mtime_ns if resolved_cfg.exists() else 0
     reader = SensorReader(sys_root=sys_root)
+    main_log = target_log or log_path()
+    rotation_days = int(cfg.get("log_rotation_days", 7))
     file_logger = build_file_logger(
-        target_log or log_path(),
+        main_log,
         max_bytes=cfg["max_log_bytes"],
         backup_count=cfg["backup_count"],
+        rotation_days=rotation_days,
     )
-    engine = TempMonitorEngine(cfg, file_logger, sys_root=sys_root, proc_root=proc_root)
+    spike_logger = build_file_logger(
+        main_log.parent / "spikes.log",
+        max_bytes=cfg["max_log_bytes"],
+        backup_count=cfg["backup_count"],
+        rotation_days=rotation_days,
+    )
+    engine = TempMonitorEngine(
+        cfg,
+        file_logger,
+        sys_root=sys_root,
+        proc_root=proc_root,
+        spike_logger=spike_logger,
+    )
     initial = reader.read(cfg["sensors"], only_enabled=True, force_nvidia=True)
     if reader.config_dirty:
         save_config(cfg, resolved_cfg)

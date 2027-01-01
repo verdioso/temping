@@ -3,7 +3,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from temping.config import DEFAULT_CONFIG
-from temping.logger import SyncingRotatingFileHandler, TempMonitorEngine, build_file_logger, format_logfmt, parse_log_line
+from temping.logger import (
+    SyncingRotatingFileHandler,
+    SyncingTimedRotatingFileHandler,
+    TempMonitorEngine,
+    build_file_logger,
+    format_logfmt,
+    parse_log_line,
+)
 from temping.notify import SustainedHeatNotifier
 from temping.sensors import Reading
 
@@ -148,3 +155,37 @@ class LoggerTests(unittest.TestCase):
         self.assertEqual(parsed["fields"]["procs"], 'Web Content (1),my "app"')
         self.assertNotIn("optional", parsed["fields"])
         self.assertIsNone(parse_log_line("not a valid line"))
+
+    def test_fans_on_ping_recover_and_separate_spikes_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            engine, log_file = self._engine(tpath)
+            spike_file = tpath / "spikes.log"
+            spike_logger = build_file_logger(spike_file, max_bytes=65536, backup_count=2, rotation_days=7)
+            engine.spike_log = spike_logger
+            self.assertIsInstance(spike_logger.handlers[0], SyncingTimedRotatingFileHandler)
+            self.assertEqual(spike_logger.handlers[0].interval, 7 * 86400)
+            self.assertEqual(spike_logger.handlers[0].suffix, "%Y-%m-%d")
+
+            with patch("temping.logger.read_fans", return_value=["tccd/cpu:65%", "tccd/gpu1:65%"]), \
+                 patch("temping.logger.time.sleep"):
+                engine.step([Reading("cpu", "CPU", "coretemp", 60.0)], now=0.0)
+                engine.step([Reading("cpu", "CPU", "coretemp", 85.0)], now=10.0)
+                engine.step([Reading("cpu", "CPU", "coretemp", 75.0)], now=20.0)
+                engine.step([Reading("cpu", "CPU", "coretemp", 74.0)], now=30.0)
+
+            for lg in (engine.log, spike_logger):
+                for h in list(lg.handlers):
+                    h.close()
+                    lg.removeHandler(h)
+
+            main_parsed = [parse_log_line(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+            spike_parsed = [parse_log_line(line) for line in spike_file.read_text(encoding="utf-8").splitlines()]
+
+            self.assertEqual([p["tag"] for p in main_parsed], ["PING", "SPIKE", "RECOVER"])
+            for entry in main_parsed:
+                self.assertEqual(entry["fields"]["fans"], "tccd/cpu:65%,tccd/gpu1:65%")
+
+            self.assertEqual([p["tag"] for p in spike_parsed], ["SPIKE", "RECOVER"])
+            self.assertEqual(spike_parsed[0]["fields"]["fans"], "tccd/cpu:65%,tccd/gpu1:65%")
+            self.assertEqual(spike_parsed[1]["fields"]["duration_s"], "20")
